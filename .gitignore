@@ -1,0 +1,8 @@
+# App data (bindings, backups, logs, settings) is per-PC
+data/
+exclude.txt
+
+# Build output
+bin/
+obj/
+*.exe
