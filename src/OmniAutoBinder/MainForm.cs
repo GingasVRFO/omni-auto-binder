@@ -41,6 +41,25 @@ public sealed class MainForm : Form
     readonly TrackBar speed = new();
     readonly StickView stick = new();
 
+    // Movement tuning tab
+    readonly Tuner tuner;
+    readonly Label tuneNow = new(), tuneGame = new(), tuneKind = new(), tuneSaved = new();
+    readonly ListBox tuneList = new();
+    readonly Button tuneReset = new(), tuneOpen = new();
+    readonly CheckBox starterOn = new(), followGame = new();
+    readonly List<SliderDef> sliders = new();
+    readonly System.Windows.Forms.Timer tuneSave = new() { Interval = 400 };
+    readonly System.Windows.Forms.Timer tuneTimer = new() { Interval = 2000 };
+    string tuneId, lastActive = "?";
+    Tuning tuneCur;
+    bool tuneLoading, tuneKeysOk;
+
+    sealed record SliderDef(TrackBar Bar, Label Value, Func<Tuning, float> Get, Action<Tuning, float> Set, Func<float, string> Show);
+    sealed record TuneItem(string Id, string Name, bool Playing)
+    {
+        public override string ToString() => (Playing ? "▶  " : "") + Name;
+    }
+
     readonly TabControl tabs = new();
     readonly NotifyIcon tray = new();
     readonly ToolStripMenuItem trayToggle = new(), trayPad = new();
@@ -51,6 +70,7 @@ public sealed class MainForm : Form
     {
         this.binder = binder;
         pad = new OmniPad(binder.DataDir);
+        tuner = new Tuner(binder.DataDir);
         settingsFile = Path.Combine(binder.DataDir, "settings.json");
         allowShow = !startHidden;
 
@@ -68,12 +88,15 @@ public sealed class MainForm : Form
         tabs.Font = new Font("Segoe UI Semibold", 12f);
         tabs.Padding = new Point(18, 6);
         var vrTab = new TabPage("VR games (auto bindings)") { BackColor = Color.White };
+        var tuneTab = new TabPage("Movement tuning") { BackColor = Color.White };
         var flatTab = new TabPage("Flat games (Xbox controller)") { BackColor = Color.White };
         tabs.TabPages.Add(vrTab);
+        tabs.TabPages.Add(tuneTab);
         tabs.TabPages.Add(flatTab);
         Controls.Add(tabs);
 
         BuildVrTab(vrTab);
+        BuildTuneTab(tuneTab);
         BuildFlatTab(flatTab);
         BuildTray();
         _ = Handle;   // so log lines from the first scan can be shown even while hidden in the tray
@@ -84,6 +107,13 @@ public sealed class MainForm : Form
             try { File.AppendAllText(binder.LogFile, line + Environment.NewLine); } catch { }
             if (IsHandleCreated) BeginInvoke(() => AppendLog(line));
         };
+        tuner.Logged += line =>
+        {
+            try { File.AppendAllText(binder.LogFile, line + Environment.NewLine); } catch { }
+            if (IsHandleCreated) BeginInvoke(() => AppendLog(line));
+        };
+        tuneSave.Tick += (_, _) => FlushTune();
+        tuneTimer.Tick += (_, _) => RefreshActiveGame();
         pad.Calibrated += () => BeginInvoke(() =>
         {
             WriteSetting("padOffset", pad.OffsetDegrees);
@@ -100,10 +130,16 @@ public sealed class MainForm : Form
         speed.Value = Math.Clamp((int)Math.Round(ReadSetting("padSpeed", 1f) * 100), speed.Minimum, speed.Maximum);
         pad.Speed = speed.Value / 100f;
         UpdateSpeedLabel();
+        starterOn.Checked = ReadSetting("starterTuning", true);
+        followGame.Checked = ReadSetting("followGame", true);
+        starterOn.CheckedChanged += (_, _) => { WriteSetting("starterTuning", starterOn.Checked); if (starterOn.Checked) RunScan(true); };
+        followGame.CheckedChanged += (_, _) => { WriteSetting("followGame", followGame.Checked); lastActive = "?"; RefreshActiveGame(); };
+        tuneTimer.Start();
 
         if (startHidden || watchOnOpen.Checked) SetWatching(true);
         else { RunScan(true); RefreshUi(); }
         RefreshPad();
+        RefreshActiveGame();
     }
 
     // ------------------------------------------------------------------ VR games tab
@@ -198,6 +234,258 @@ public sealed class MainForm : Form
         tips.SetToolTip(excludeBtn, "Remove this game's auto binding and never make one for it.");
         tips.SetToolTip(removeAll, "Stops watching and removes every binding this app made. Virtuix's own bindings are never touched.");
         tips.SetToolTip(list, "Double-click a game to open its binding file.");
+    }
+
+    // ------------------------------------------------------------------ Movement tuning tab
+
+    void BuildTuneTab(TabPage page)
+    {
+        // Docking order: settings (fill), game list (left), options (bottom), header (top).
+        page.Padding = new Padding(16, 12, 16, 12);
+
+        var right = new Panel { Dock = DockStyle.Fill, AutoScroll = true, Padding = new Padding(22, 0, 0, 0) };
+        var flow = new FlowLayoutPanel { FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoSize = true, Dock = DockStyle.Top };
+        tuneGame.Font = new Font("Segoe UI Semibold", 16f);
+        tuneGame.AutoSize = true;
+        tuneKind.AutoSize = true;
+        tuneKind.MaximumSize = new Size(640, 0);
+        tuneKind.ForeColor = Muted;
+        tuneKind.Margin = new Padding(3, 2, 3, 6);
+        flow.Controls.Add(tuneGame);
+        flow.Controls.Add(tuneKind);
+
+        AddSlider(flow, "Speed", "How fast you move in the game for the same pace on the Omni.",
+            30, 300, t => t.Multiplier, (t, v) => t.Multiplier = v, v => $"{v:0.00}×");
+        AddSlider(flow, "Start push", "Raise it if slow or small steps don't move you, or movement stutters (the game's stick dead zone).",
+            0, 60, t => t.MinSpeed, (t, v) => t.MinSpeed = v, v => $"{v:0.00}");
+        AddSlider(flow, "Walk gentleness", "Raise it if you hit full speed too easily while walking.",
+            0, 60, t => t.MinRange, (t, v) => t.MinRange = v, v => $"{v:0.00}");
+        AddSlider(flow, "Full speed at", "Lower it if jogging never reaches the game's run speed.",
+            40, 100, t => t.MaxRange, (t, v) => t.MaxRange = v, v => $"{v:0.00}");
+        AddSlider(flow, "Top speed limit", "Lower it if jogging makes you go too fast. All the way right = no limit.",
+            10, 100, t => t.MaxSpeed <= 0 ? 1f : t.MaxSpeed, (t, v) => t.MaxSpeed = v >= 0.995f ? 0f : v, v => v >= 0.995f ? "off" : $"{v:0.00}");
+        AddSlider(flow, "Direction", "Right: you move where your body faces. Left: where you look. Move it right if you drift toward where you look.",
+            0, 100, t => t.Coupling, (t, v) => t.Coupling = v, v => $"{v:0.00}" + (v >= 0.85f ? " body" : v <= 0.3f ? " head" : ""));
+
+        var buttons = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = new Padding(0, 16, 0, 0) };
+        Setup(tuneReset, "Reset to Virtuix's settings", (_, _) => ResetTune());
+        Setup(tuneOpen, "Open profile file", (_, _) => { string f = tuneId == null ? null : tuner.ProfileFile(tuneId); if (f != null) Process.Start("notepad.exe", $"\"{f}\""); });
+        buttons.Controls.Add(tuneReset);
+        buttons.Controls.Add(tuneOpen);
+        flow.Controls.Add(buttons);
+        tuneSaved.AutoSize = true;
+        tuneSaved.MaximumSize = new Size(640, 0);
+        tuneSaved.ForeColor = Accent;
+        tuneSaved.Margin = new Padding(3, 8, 3, 0);
+        flow.Controls.Add(tuneSaved);
+        right.Controls.Add(flow);
+        page.Controls.Add(right);
+
+        var left = new Panel { Dock = DockStyle.Left, Width = 400 };
+        tuneList.Dock = DockStyle.Fill;
+        tuneList.Font = new Font("Segoe UI", 12.5f);
+        tuneList.DrawMode = DrawMode.OwnerDrawFixed;
+        tuneList.ItemHeight = 36;
+        tuneList.IntegralHeight = false;
+        tuneList.BorderStyle = BorderStyle.FixedSingle;
+        tuneList.DrawItem += (_, e) =>
+        {
+            if (e.Index < 0) return;
+            e.DrawBackground();
+            var it = (TuneItem)tuneList.Items[e.Index];
+            bool sel = (e.State & DrawItemState.Selected) != 0;
+            var color = sel ? SystemColors.HighlightText : it.Playing ? Accent : ForeColor;
+            TextRenderer.DrawText(e.Graphics, it.ToString(), e.Font, new Rectangle(e.Bounds.X + 8, e.Bounds.Y, e.Bounds.Width - 8, e.Bounds.Height),
+                color, TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+        };
+        tuneList.SelectedIndexChanged += (_, _) => { if (tuneList.SelectedItem is TuneItem it && it.Id != tuneId) LoadTune(it.Id); };
+        left.Controls.Add(tuneList);
+        left.Controls.Add(new Label { Text = "Games  (▶ = playing now)", Dock = DockStyle.Top, Height = 28, ForeColor = Muted });
+        page.Controls.Add(left);
+
+        var options = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 50, WrapContents = false, Padding = new Padding(0, 10, 0, 0) };
+        followGame.Text = "Jump to the game I'm playing";
+        followGame.AutoSize = true;
+        starterOn.Text = "Give games without a Virtuix profile a starter tuning";
+        starterOn.AutoSize = true;
+        options.Controls.Add(followGame);
+        options.Controls.Add(starterOn);
+        page.Controls.Add(options);
+
+        var header = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, FlowDirection = FlowDirection.TopDown, WrapContents = false, Padding = new Padding(0, 0, 0, 12) };
+        header.Controls.Add(new Label { Text = "Movement tuning", Font = new Font("Segoe UI Semibold", 18f), AutoSize = true });
+        tuneNow.AutoSize = true;
+        tuneNow.MaximumSize = new Size(1100, 0);
+        tuneNow.Font = new Font("Segoe UI Semibold", 12f);
+        header.Controls.Add(tuneNow);
+        header.Controls.Add(new Label
+        {
+            AutoSize = true,
+            MaximumSize = new Size(1100, 0),
+            ForeColor = Muted,
+            Text = "Omni Connect applies changes right away, even mid-game. In the headset: Ctrl+Alt+= / Ctrl+Alt+- for speed, " +
+                   "Ctrl+Alt+] / Ctrl+Alt+[ for start push (you'll hear a higher or lower beep).",
+        });
+        page.Controls.Add(header);
+
+        var tips = new ToolTip();
+        tips.SetToolTip(starterOn, "Uses the typical values from Virtuix's own tuned games. Never replaces an official profile or one you made. Turning it off keeps the ones already added.");
+        tips.SetToolTip(tuneReset, "Removes this app's profile for the game (or puts back the one you had before).");
+    }
+
+    void AddSlider(Control parent, string name, string hint, int min, int max, Func<Tuning, float> get, Action<Tuning, float> set, Func<float, string> show)
+    {
+        var box = new TableLayoutPanel { ColumnCount = 3, RowCount = 2, AutoSize = true, Margin = new Padding(0, 12, 0, 0) };
+        box.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 210));
+        box.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 330));
+        box.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        var label = new Label { Text = name, Font = new Font("Segoe UI Semibold", 12f), AutoSize = true, Margin = new Padding(0, 6, 8, 0) };
+        var bar = new TrackBar { Minimum = min, Maximum = max, Width = 330, TickStyle = TickStyle.None, SmallChange = 1, LargeChange = 5, AutoSize = true };
+        var value = new Label { AutoSize = true, Font = new Font("Segoe UI Semibold", 12f), Margin = new Padding(8, 6, 0, 0), MinimumSize = new Size(90, 0) };
+        var hintLabel = new Label { Text = hint, AutoSize = true, ForeColor = Muted, MaximumSize = new Size(620, 0), Margin = new Padding(0, 0, 0, 4) };
+        box.Controls.Add(label, 0, 0);
+        box.Controls.Add(bar, 1, 0);
+        box.Controls.Add(value, 2, 0);
+        box.Controls.Add(hintLabel, 0, 1);
+        box.SetColumnSpan(hintLabel, 3);
+        parent.Controls.Add(box);
+        var def = new SliderDef(bar, value, get, set, show);
+        sliders.Add(def);
+        bar.ValueChanged += (_, _) =>
+        {
+            value.Text = show(bar.Value / 100f);
+            if (tuneLoading || tuneCur == null) return;
+            set(tuneCur, bar.Value / 100f);
+            tuneSaved.Text = "";
+            tuneSave.Stop();
+            tuneSave.Start();
+        };
+    }
+
+    string TuneName(string id) => id == Tuner.DefaultId ? "All other games (Virtuix default)" : binder.Name("steam.app." + id);
+
+    void RefreshTuneList()
+    {
+        var items = new List<TuneItem> { new(Tuner.DefaultId, TuneName(Tuner.DefaultId), lastActive == Tuner.DefaultId) };
+        var ids = binder.Games.Keys.Select(Tuner.SteamId).Where(i => i != null).ToHashSet();
+        if (lastActive != null && lastActive != "?" && lastActive != Tuner.DefaultId) ids.Add(lastActive);
+        items.AddRange(ids.Select(i => new TuneItem(i, TuneName(i), i == lastActive)).OrderBy(i => !i.Playing).ThenBy(i => i.Name, StringComparer.OrdinalIgnoreCase));
+
+        string keep = tuneId;
+        tuneLoading = true;
+        tuneList.BeginUpdate();
+        tuneList.Items.Clear();
+        foreach (var it in items) tuneList.Items.Add(it);
+        int idx = items.FindIndex(i => i.Id == keep);
+        tuneList.SelectedIndex = idx >= 0 ? idx : -1;
+        tuneList.EndUpdate();
+        tuneLoading = false;
+        if (keep == null && items.Count > 0) tuneList.SelectedIndex = 0;
+    }
+
+    void RefreshActiveGame()
+    {
+        if (!tuner.Available) { tuneNow.Text = "Omni Connect's game profiles weren't found. Install Omni Connect for PC."; tuneNow.ForeColor = Danger; return; }
+        string active = tuner.ActiveGameId();
+        if (active == lastActive) return;
+        lastActive = active;
+        tuneNow.ForeColor = active == null || active == Tuner.DefaultId ? Muted : Accent;
+        tuneNow.Text = active == null ? "Omni Connect isn't running, or hasn't seen a game yet."
+            : active == Tuner.DefaultId ? "No game with its own Steam profile is running. Non-Steam games (like BetterVR) use “All other games”."
+            : $"Playing now: {TuneName(active)}. Changes apply right away.";
+        RefreshTuneList();
+        if (followGame.Checked && active != null && active != tuneId)
+        {
+            int idx = tuneList.Items.Cast<TuneItem>().ToList().FindIndex(i => i.Id == active);
+            if (idx >= 0) tuneList.SelectedIndex = idx;
+        }
+    }
+
+    void LoadTune(string id)
+    {
+        FlushTune();
+        tuneId = id;
+        tuneCur = tuner.Effective(id).Clone();
+        tuneLoading = true;
+        foreach (var s in sliders)
+        {
+            s.Bar.Value = Math.Clamp((int)Math.Round(s.Get(tuneCur) * 100), s.Bar.Minimum, s.Bar.Maximum);
+            s.Value.Text = s.Show(s.Bar.Value / 100f);
+        }
+        tuneLoading = false;
+        tuneGame.Text = TuneName(id);
+        tuneSaved.Text = "";
+        UpdateTuneKind();
+    }
+
+    void UpdateTuneKind()
+    {
+        if (tuneId == null) return;
+        var kind = tuner.Kind(tuneId);
+        tuneKind.Text = tuneId == Tuner.DefaultId
+            ? "Used by every game with no profile of its own, including non-Steam games like BetterVR. " +
+              (kind == ProfileKind.None ? "These are Virtuix's default settings." : kind == ProfileKind.Ours ? "Changed here." : "Changes here replace your own default (a backup is kept).")
+            : kind switch
+            {
+                ProfileKind.Ours => "Tuning made by this app. Reset goes back to Virtuix's settings.",
+                ProfileKind.Yours => "Your own custom profile. Moving a slider saves over it; a backup is kept and Reset puts it back.",
+                ProfileKind.Official => "Virtuix's official tuning. Moving a slider saves your own copy; Reset goes back to Virtuix's.",
+                _ => "No profile yet, so this game uses the “All other games” settings. Moving a slider gives it its own.",
+            };
+        tuneReset.Enabled = kind == ProfileKind.Ours;
+        tuneOpen.Enabled = tuner.ProfileFile(tuneId) != null;
+        foreach (var s in sliders) s.Bar.Enabled = tuner.Available;
+    }
+
+    void FlushTune()
+    {
+        if (!tuneSave.Enabled) return;
+        tuneSave.Stop();
+        if (tuneId == null || tuneCur == null) return;
+        try
+        {
+            tuner.Save(tuneId, tuneCur, TuneName(tuneId));
+            tuneSaved.Text = $"Saved at {DateTime.Now:HH:mm:ss}." + (tuneId == lastActive ? " Omni Connect is using it now." : " It's used the next time the game starts.");
+        }
+        catch (Exception ex) { tuneSaved.Text = "Couldn't save: " + ex.Message; }
+        UpdateTuneKind();
+    }
+
+    void ResetTune()
+    {
+        if (tuneId == null) return;
+        tuneSave.Stop();
+        tuner.Reset(tuneId, TuneName(tuneId));
+        LoadTune(tuneId);
+        tuneSaved.Text = "Reset.";
+    }
+
+    // Ctrl+Alt+= / - : speed; Ctrl+Alt+] / [ : start push. Acts on the game Omni Connect is using now.
+    void HotkeyTune(int which)
+    {
+        string id = tuner.Available ? tuner.ActiveGameId() : null;
+        if (id == null) { SystemSounds.Hand.Play(); return; }
+        FlushTune();
+        var t = id == tuneId && tuneCur != null ? tuneCur : tuner.Effective(id).Clone();
+        float level;
+        string what;
+        if (which < 2)
+        {
+            t.Multiplier = (float)Math.Round(Math.Clamp(t.Multiplier + (which == 0 ? 0.1f : -0.1f), 0.3f, 3f), 2);
+            level = t.Multiplier / 3f;
+            what = $"speed {t.Multiplier:0.00}×";
+        }
+        else
+        {
+            t.MinSpeed = (float)Math.Round(Math.Clamp(t.MinSpeed + (which == 2 ? 0.05f : -0.05f), 0f, 0.6f), 2);
+            level = t.MinSpeed / 0.6f;
+            what = $"start push {t.MinSpeed:0.00}";
+        }
+        tuner.Save(id, t, TuneName(id));
+        int freq = 350 + (int)(level * 1000);
+        Task.Run(() => { try { Console.Beep(freq, 140); } catch { } });
+        AppendLog($"{DateTime.Now:yyyy-MM-dd HH:mm:ss}  Tuning     {TuneName(id)}: {what} (hotkey)");
+        if (id == tuneId) LoadTune(id);
     }
 
     // ------------------------------------------------------------------ Flat games tab
@@ -373,10 +661,19 @@ public sealed class MainForm : Form
     {
         if (busy) return;
         busy = true;
+        bool starter = starterOn.Checked;
         Task.Run(() =>
         {
             string error = null;
-            try { binder.Scan(force); } catch (Exception ex) { error = ex.Message; }
+            try
+            {
+                binder.Scan(force);
+                // Auto-bound Steam games with no profile at all get typical settings instead of Virtuix's bare default.
+                if (starter && tuner.Available)
+                    foreach (var g in binder.Games.Values.Where(g => g.Status == GameStatus.AutoBound).ToList())
+                        tuner.EnsureStarter(Tuner.SteamId(g.AppKey), g.Name);
+            }
+            catch (Exception ex) { error = ex.Message; }
             return (error, binder.NewlyBound.ToList());
         }).ContinueWith(t =>
         {
@@ -442,6 +739,8 @@ public sealed class MainForm : Form
         }
         list.EndUpdate();
         UpdateSelectionButtons();
+        RefreshTuneList();
+        UpdateTuneKind();
     }
 
     void UpdateSelectionButtons()
@@ -472,11 +771,15 @@ public sealed class MainForm : Form
     void RemoveAllBindings()
     {
         if (MessageBox.Show(this,
-                "Stop watching and remove every Omni binding this app made?\n\nVirtuix's own bindings and any others you have are not touched. Restart SteamVR afterwards.",
+                "Stop watching and remove every Omni binding and tuning profile this app made?\n\n" +
+                "Virtuix's own bindings and profiles are not touched, and any profile of yours that this app changed is put back. Restart SteamVR afterwards.",
                 "Remove all auto bindings", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
         SetWatching(false);
+        starterOn.Checked = false;
         int n = binder.RemoveAll();
-        AppendLog($"{DateTime.Now:yyyy-MM-dd HH:mm:ss}  Removed {n} auto bindings.");
+        int p = tuner.RemoveAll();
+        AppendLog($"{DateTime.Now:yyyy-MM-dd HH:mm:ss}  Removed {n} auto bindings and {p} tuning profiles.");
+        if (tuneId != null) LoadTune(tuneId);
         RefreshUi();
     }
 
@@ -558,11 +861,23 @@ public sealed class MainForm : Form
     {
         base.OnHandleCreated(e);
         hotkeyOk = RegisterHotKey(Handle, HotkeyId, 0x0001 | 0x0002 | 0x4000, (uint)Keys.O);   // Ctrl+Alt+O, no repeat
+        tuneKeysOk = true;
+        for (int i = 0; i < TuneKeys.Length; i++)
+            tuneKeysOk &= RegisterHotKey(Handle, TuneHotkeyBase + i, 0x0001 | 0x0002, (uint)TuneKeys[i]);   // Ctrl+Alt+key
     }
+
+    // Ctrl+Alt+ =  -  ]  [
+    static readonly Keys[] TuneKeys = { Keys.Oemplus, Keys.OemMinus, Keys.OemCloseBrackets, Keys.OemOpenBrackets };
+    const int TuneHotkeyBase = 0x4F60;
 
     protected override void WndProc(ref Message m)
     {
-        if (m.Msg == WM_HOTKEY && m.WParam.ToInt32() == HotkeyId) StartCalibration();
+        if (m.Msg == WM_HOTKEY)
+        {
+            int id = m.WParam.ToInt32();
+            if (id == HotkeyId) StartCalibration();
+            else if (id >= TuneHotkeyBase && id < TuneHotkeyBase + TuneKeys.Length) HotkeyTune(id - TuneHotkeyBase);
+        }
         base.WndProc(ref m);
     }
 
@@ -605,8 +920,11 @@ public sealed class MainForm : Form
         }
         timer.Stop();
         padTimer.Stop();
+        tuneTimer.Stop();
+        FlushTune();
         pad.Stop();
         if (hotkeyOk) UnregisterHotKey(Handle, HotkeyId);
+        for (int i = 0; i < TuneKeys.Length; i++) UnregisterHotKey(Handle, TuneHotkeyBase + i);
         tray.Visible = false;
         base.OnFormClosing(e);
     }
@@ -631,6 +949,7 @@ public sealed class MainForm : Form
         }
         catch { }
         if (!hotkeyOk) log.AppendText("Note: Ctrl+Alt+O is used by another program, so the calibrate hotkey is off. Use the Calibrate button or the left-stick long-press." + Environment.NewLine);
+        if (!tuneKeysOk) log.AppendText("Note: another program already uses one of the tuning hotkeys (Ctrl+Alt+= - ] [). Use the Movement tuning tab instead." + Environment.NewLine);
     }
 
     static string Summarize(List<string> names) =>

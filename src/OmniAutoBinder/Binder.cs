@@ -169,6 +169,8 @@ public sealed class Binder
                 var nm = Regex.Match(File.ReadAllText(acf), "\"name\"\\s+\"([^\"]+)\"");
                 if (nm.Success) { n = nm.Groups[1].Value; break; }
             }
+            // Not installed: fall back to the name in Virtuix's official profile, if there is one.
+            if (n == app) n = Tuner.OfficialName(m.Groups[1].Value) ?? app;
         }
         else if ((m = Regex.Match(app, @"^system\.generated\.openxr\.(.+)\.([^.]+)\.exe$")).Success)
         {

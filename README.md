@@ -46,6 +46,24 @@ The game list shows what happened to each game:
 - **It survives Omni Connect updates.** Updates reset the Omni driver folder, and the app puts its bindings back automatically.
 - **Undo is one click.** **Remove all auto bindings…** takes every one of them out again.
 
+## Movement tuning
+
+A binding makes a game walk; tuning makes it walk *right*. Omni Connect reads a tuning profile per Steam game (speed, dead zone, walk/run balance, direction). Games without one fall back to Virtuix's bare default, which is often too slow and lets slow steps fall into the game's stick dead zone.
+
+- **Starter tuning:** an auto-bound Steam game with no profile gets one with typical values, taken from the middle of Virtuix's own tuned games (currently speed 1.5×, start push 0.2). It never replaces an official profile or one you made.
+- **Live tuning:** the **Movement tuning** tab has sliders for each game. Omni Connect applies changes right away, even mid-game. With **Jump to the game I'm playing** on, the tab follows the game you're in.
+- **Hotkeys in the headset:** Ctrl+Alt+= / Ctrl+Alt+- change speed, Ctrl+Alt+] / Ctrl+Alt+[ change start push, for the game you're playing. A higher or lower beep confirms.
+- **Non-Steam games** (like BetterVR) use **All other games**, which is Omni Connect's default profile.
+
+| If… | Try |
+| --- | --- |
+| Slow or small steps don't move you, or movement stutters | Raise **Start push** |
+| Walking is fine but jogging is too slow | Raise **Speed** and lower **Full speed at** |
+| You hit full speed too easily | Raise **Walk gentleness** or lower **Top speed limit** |
+| You drift toward where you look | Move **Direction** toward body |
+
+**It only writes its own profiles** in Omni Connect's `custom` folder. If you move a slider for a game that has your own custom profile, that profile is backed up first, and **Reset** puts it back. Official profiles are never edited.
+
 ## Flat games (virtual Xbox controller)
 
 1. Open the **Flat games** tab and press **Start**. A virtual Xbox 360 controller appears.
